@@ -618,6 +618,7 @@ message Action {
   // directory, as well as every subdirectory and content blob referred to, MUST
   // be in the
   // [ContentAddressableStorage][build.bazel.remote.execution.v2.ContentAddressableStorage].
+  // Exactly one of input_root_digest and nonempty input_layers MUST be set.
   Digest input_root_digest = 2;
 
   reserved 3 to 5; // Used for fields moved to [Command][build.bazel.remote.execution.v2.Command].
@@ -671,6 +672,106 @@ message Action {
   // as those in the [Command][build.bazel.remote.execution.v2.Command]. Servers
   // SHOULD prefer those set here.
   Platform platform = 10;
+
+  // Input layers, from lowest to highest. Mutually exclusive with
+  // input_root_digest. The first layer MUST reference a root Directory in CAS.
+  // Any subsequent layers MUST be manifests. An empty list means no layers.
+  //
+  // Use with Execute only when the server advertises supports_input_layers.
+  // Set Action.do_not_cache and ExecuteRequest.skip_cache_lookup. The Action
+  // and its Command are limited to 1 MiB and 4 MiB, respectively, and the
+  // serialized input_layers fields to 64 KiB. At most eight manifests and
+  // 1024 file replacements combined are allowed.
+  repeated InputLayer input_layers = 11;
+}
+
+// An input tree or a set of content replacements over the preceding layers.
+message InputLayer {
+  oneof layer {
+    // Digest of a serialized Directory at the root of a Merkle tree, not
+    // a Tree message. All base Directories and effective file blobs MUST
+    // be available in CAS; overridden file contents need not be present.
+    //
+    // When a manifest is present, the segment and path rules below apply to
+    // the whole base, including untouched files, directories and symlink
+    // names. No base directory may be more than 128 levels below the root,
+    // even if empty. The expanded base may contain at most 65,536 nodes
+    // (including the root). Each serialized Directory is limited to 1 MiB
+    // and the distinct Directory blobs together to 8 MiB.
+    Digest root_directory_digest = 1;
+
+    InputOverlay manifest = 2;
+  }
+}
+
+// Replaces regular-file contents, without changing node types, names, or
+// metadata. In a stack of manifests, the last entry for a path wins.
+//
+// Example: these layers replace src/lib/a.cc and src/lib/b.cc in an
+// existing Merkle tree. This Action fragment omits the command digest and
+// uses illustrative hashes. The manifest stores the shared prefix once.
+//
+// ```jsonc
+// {
+//   "doNotCache": true,
+//   "inputLayers": [
+//     {
+//       // The base already contains both files.
+//       "rootDirectoryDigest": {
+//         "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+//         "sizeBytes": "128"
+//       }
+//     },
+//     {
+//       "manifest": {
+//         "paths": [
+//           { "parentIndex": -1, "segment": "src" }, // [0]: src
+//           { "parentIndex": 0, "segment": "lib" },  // [1]: src/lib
+//           {
+//             "parentIndex": 1, // [2]: src/lib/a.cc
+//             "segment": "a.cc",
+//             "blobDigest": {
+//               "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+//               "sizeBytes": "42"
+//             }
+//           },
+//           {
+//             "parentIndex": 1, // [3]: src/lib/b.cc
+//             "segment": "b.cc",
+//             "blobDigest": {
+//               "hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+//               "sizeBytes": "57"
+//             }
+//           }
+//         ]
+//       }
+//     }
+//   ]
+// }
+// ```
+message InputOverlay {
+  // A nonempty path trie in parent-before-child order, indexed from zero.
+  // Parent index -1 denotes the implicit input root. Each (parent_index,
+  // segment) pair MUST be unique. Each internal node MUST have at least one
+  // child.
+  repeated PathNode paths = 1;
+
+  message PathNode {
+    // MUST be set to -1 for a child of the implicit root or to the zero-based
+    // index of a parent PathNode earlier in paths.
+    optional int32 parent_index = 1;
+
+    // One UTF-8 path component. Empty segments, ".", "..", slash, backslash
+    // and NUL are invalid. A segment is at most 255 bytes and a full path,
+    // including the separating slashes, at most 4095 bytes. A file may
+    // have at most 128 directory ancestors below the root.
+    string segment = 2;
+
+    // Present on leaves only. The path MUST name an existing regular file
+    // in the base tree, without following symlinks. Replaces its digest
+    // only; permissions and other metadata are inherited from the base.
+    Digest blob_digest = 3;
+  }
 }
 
 // A `Command` is the actual command executed by a worker running an
@@ -2455,6 +2556,13 @@ message ExecutionCapabilities {
   // remote execution system MUST use the same digest function as the
   // one used to construct the action.
   repeated DigestFunction.Value digest_functions = 5;
+
+  // Whether Execute supports Action.input_layers. Servers MUST NOT advertise
+  // this unless all Execute handlers that can serve the authenticated CAS
+  // namespace support layers: a legacy handler might otherwise ignore
+  // input_layers. The namespace and support must remain stable throughout
+  // an invocation, including retries and reconnects.
+  bool supports_input_layers = 6;
 }
 
 // Details for the tool used to call the API.
